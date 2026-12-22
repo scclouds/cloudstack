@@ -19,12 +19,14 @@ package org.apache.cloudstack.backup.dao;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 
 import javax.annotation.PostConstruct;
 import javax.inject.Inject;
 
+import com.cloud.domain.dao.DomainDao;
 import com.cloud.utils.DateUtil;
 import com.cloud.utils.Pair;
 import com.cloud.utils.db.Filter;
@@ -33,6 +35,8 @@ import com.cloud.utils.db.JoinBuilder.JoinType;
 import com.cloud.utils.db.TransactionLegacy;
 import com.cloud.vm.VMInstanceVO;
 import com.cloud.vm.dao.VMInstanceDao;
+import org.apache.cloudstack.acl.ListingScope;
+import org.apache.cloudstack.acl.ListingScopeSearchHelper;
 import org.apache.cloudstack.backup.BackupScheduleVO;
 
 import com.cloud.utils.db.GenericDaoBase;
@@ -42,6 +46,8 @@ import com.cloud.utils.db.SearchCriteria;
 public class BackupScheduleDaoImpl extends GenericDaoBase<BackupScheduleVO, Long> implements BackupScheduleDao {
     @Inject
     private VMInstanceDao virtualMachineDao;
+    @Inject
+    private DomainDao domainDao;
 
     private SearchBuilder<BackupScheduleVO> backupScheduleSearch;
     private SearchBuilder<BackupScheduleVO> executableSchedulesSearch;
@@ -67,8 +73,8 @@ public class BackupScheduleDaoImpl extends GenericDaoBase<BackupScheduleVO, Long
         listBackupSchedulesSearch = createSearchBuilder();
         listBackupSchedulesSearch.and("id", listBackupSchedulesSearch.entity().getId(), SearchCriteria.Op.EQ);
         listBackupSchedulesSearch.and("vm_id", listBackupSchedulesSearch.entity().getVmId(), SearchCriteria.Op.EQ);
-        listBackupSchedulesSearch.and("account_id", listBackupSchedulesSearch.entity().getAccountId(), SearchCriteria.Op.EQ);
-        listBackupSchedulesSearch.and("domain_ids", listBackupSchedulesSearch.entity().getDomainId(), SearchCriteria.Op.IN);
+        listBackupSchedulesSearch.and(ListingScopeSearchHelper.ACCOUNT_IDS, listBackupSchedulesSearch.entity().getAccountId(), SearchCriteria.Op.IN);
+        listBackupSchedulesSearch.and(ListingScopeSearchHelper.DOMAIN_IDS, listBackupSchedulesSearch.entity().getDomainId(), SearchCriteria.Op.IN);
         listBackupSchedulesSearch.and("interval_type", listBackupSchedulesSearch.entity().getScheduleType(), SearchCriteria.Op.EQ);
         listBackupSchedulesSearch.and("quiesce_vm", listBackupSchedulesSearch.entity().getQuiesceVM(), SearchCriteria.Op.EQ);
         listBackupSchedulesSearch.done();
@@ -76,8 +82,8 @@ public class BackupScheduleDaoImpl extends GenericDaoBase<BackupScheduleVO, Long
         listBackupSchedulesWithHostNameSearch = createSearchBuilder();
         listBackupSchedulesWithHostNameSearch.and("id", listBackupSchedulesWithHostNameSearch.entity().getId(), SearchCriteria.Op.EQ);
         listBackupSchedulesWithHostNameSearch.and("vm_id", listBackupSchedulesWithHostNameSearch.entity().getVmId(), SearchCriteria.Op.EQ);
-        listBackupSchedulesWithHostNameSearch.and("account_id", listBackupSchedulesWithHostNameSearch.entity().getAccountId(), SearchCriteria.Op.EQ);
-        listBackupSchedulesWithHostNameSearch.and("domain_ids", listBackupSchedulesWithHostNameSearch.entity().getDomainId(), SearchCriteria.Op.IN);
+        listBackupSchedulesWithHostNameSearch.and(ListingScopeSearchHelper.ACCOUNT_IDS, listBackupSchedulesWithHostNameSearch.entity().getAccountId(), SearchCriteria.Op.IN);
+        listBackupSchedulesWithHostNameSearch.and(ListingScopeSearchHelper.DOMAIN_IDS, listBackupSchedulesWithHostNameSearch.entity().getDomainId(), SearchCriteria.Op.IN);
         listBackupSchedulesWithHostNameSearch.and("interval_type", listBackupSchedulesWithHostNameSearch.entity().getScheduleType(), SearchCriteria.Op.EQ);
         listBackupSchedulesWithHostNameSearch.and("quiesce_vm", listBackupSchedulesWithHostNameSearch.entity().getQuiesceVM(), SearchCriteria.Op.EQ);
 
@@ -127,10 +133,14 @@ public class BackupScheduleDaoImpl extends GenericDaoBase<BackupScheduleVO, Long
     }
 
     @Override
-    public Pair<List<BackupScheduleVO>, Integer> listSchedules(Long accountId, List<Long> domainList, Long scheduleId, Integer intervalType, Long vmId, Boolean quiesceVM, String keyword) {
+    public Pair<List<BackupScheduleVO>, Integer> listSchedules(ListingScope scope, Long scheduleId, Integer intervalType, Long vmId, Boolean quiesceVM, String keyword) {
+        if (scope.getKind() == ListingScope.Kind.NONE) {
+            return new Pair<>(Collections.emptyList(), 0);
+        }
+
         SearchCriteria<BackupScheduleVO> sc = (keyword != null && !keyword.isEmpty()) ? listBackupSchedulesWithHostNameSearch.create() : listBackupSchedulesSearch.create();
 
-        sc.setParametersIfNotNull("account_id", accountId);
+        ListingScopeSearchHelper.applyScope(sc, scope, domainDao);
         sc.setParametersIfNotNull("vm_id", vmId);
         sc.setParametersIfNotNull("id", scheduleId);
         sc.setParametersIfNotNull("interval_type", intervalType);
@@ -138,10 +148,6 @@ public class BackupScheduleDaoImpl extends GenericDaoBase<BackupScheduleVO, Long
 
         if (keyword != null && !keyword.isEmpty()) {
             sc.setJoinParametersIfNotNull("virtualMachineJoin", "hostName", "%" + keyword + "%");
-        }
-
-        if (!domainList.isEmpty()) {
-            sc.setParameters("domain_ids", domainList.toArray());
         }
 
         Filter searchFilter = new Filter(BackupScheduleVO.class, "id", false, null, null);

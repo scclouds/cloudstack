@@ -34,6 +34,8 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.naming.ConfigurationException;
 
+import org.apache.cloudstack.acl.ListingRequest;
+import org.apache.cloudstack.acl.ListingScope;
 import org.apache.cloudstack.acl.SecurityChecker;
 import org.apache.cloudstack.annotation.AnnotationService;
 import org.apache.cloudstack.annotation.dao.AnnotationDao;
@@ -1413,9 +1415,8 @@ public class SnapshotManagerImpl extends MutualExclusiveIdsManagerBase implement
             intervalTypeOrdinal = intervalType.ordinal();
         }
 
-        Pair<Long, List<Long>> accountIdDomainListPair = _accountMgr.validateAccountProjectAndDomainForListing(accountName, domainId, projectId);
-        Long accountId = accountIdDomainListPair.first();
-        List<Long> domainsList = accountIdDomainListPair.second();
+        ListingRequest listingRequest = new ListingRequest(accountName, domainId, projectId, cmd.isRecursive(), cmd.listAll());
+        ListingScope scope = _accountMgr.resolveListingScope(caller, listingRequest);
 
         if (volumeId != null) {
             logger.trace("Searching for volume with ID [{}]", volumeId);
@@ -1430,29 +1431,11 @@ public class SnapshotManagerImpl extends MutualExclusiveIdsManagerBase implement
             _accountMgr.checkAccess(caller, null, true, volume);
 
             logger.debug("Caller has access to the volume. Filtering listing to volume's snapshot policies.");
-            accountId = volume.getAccountId();
-            domainsList.clear();
-            domainsList.add(volume.getDomainId());
+            scope = ListingScope.account(volume.getAccountId());
         }
 
-        if (domainsList.isEmpty()) {
-            if (accountName == null && projectId == null) {
-                logger.info("Defaulting policies listing to the caller account's domain as none was informed previously.");
-                domainsList.add(caller.getDomainId());
-            } else {
-                Account account = _accountDao.findById(accountId);
-                logger.info("Defaulting policies listing domain to [{}] as it is the domain of informed account [{}].", account.getDomainId(), account.getUuid());
-                domainsList.add(account.getDomainId());
-            }
-        }
-
-        boolean wasDomainInformed = domainId != null;
-        final Pair<Long, List<Long>> finalAccountIdDomainListPair = _accountMgr.finalizeListingFiltersBasedOnRecursiveAndListAll(cmd.isRecursive(), cmd.listAll(), wasDomainInformed, accountId, domainsList);
-        accountId = finalAccountIdDomainListPair.first();
-        domainsList = finalAccountIdDomainListPair.second();
-
-        logger.debug("Searching for snapshot schedule filtering by: domains {}, account [{}], interval type [{}], volume ID: [{}], schedule ID: [{}], keyword: [{}]", domainsList, accountId, strIntervalType, volumeId, snapshotScheduleId, cmd.getKeyword());
-        Pair<List<SnapshotPolicyVO>, Integer> result = _snapshotPolicyDao.listSnapshotPolicies(accountId, domainsList, snapshotScheduleId, intervalTypeOrdinal, volumeId, cmd.getKeyword());
+        logger.debug("Searching for snapshot policies filtering by: scope [{}], interval type [{}], volume ID: [{}], schedule ID: [{}], keyword: [{}]", scope, strIntervalType, volumeId, snapshotScheduleId, cmd.getKeyword());
+        Pair<List<SnapshotPolicyVO>, Integer> result = _snapshotPolicyDao.listSnapshotPolicies(scope, snapshotScheduleId, intervalTypeOrdinal, volumeId, cmd.getKeyword());
         return new Pair<>(result.first(), result.second());
     }
 

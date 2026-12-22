@@ -25,6 +25,8 @@ import javax.inject.Inject;
 import javax.naming.ConfigurationException;
 
 import com.cloud.api.auth.SetupUserTwoFactorAuthenticationCmd;
+import org.apache.cloudstack.acl.ListingRequest;
+import org.apache.cloudstack.acl.ListingScope;
 import org.apache.cloudstack.acl.RolePermissionEntity;
 import org.apache.cloudstack.acl.apikeypair.ApiKeyPairPermission;
 import org.apache.cloudstack.api.BaseCmd;
@@ -616,7 +618,7 @@ public class MockAccountManager extends ManagerBase implements AccountManager {
     }
 
     @Override
-    public Long finalizeAccountIdAndCheckCallerAccess(String accountName, Long domainId, Long projectId) {
+    public ListingScope resolveListingScope(Account caller, ListingRequest request) {
         return null;
     }
 }

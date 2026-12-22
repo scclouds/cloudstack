@@ -23,6 +23,7 @@ import com.cloud.utils.DateUtil.IntervalType;
 import com.cloud.utils.Pair;
 import com.cloud.utils.db.Filter;
 import com.cloud.utils.db.GenericDao;
+import org.apache.cloudstack.acl.ListingScope;
 
 /*
  * Data Access Object for snapshot_policy table
@@ -40,5 +41,5 @@ public interface SnapshotPolicyDao extends GenericDao<SnapshotPolicyVO, Long> {
 
     List<SnapshotPolicyVO> listActivePolicies();
 
-    Pair<List<SnapshotPolicyVO>, Integer> listSnapshotPolicies(Long accountId, List<Long> domainIds, Long scheduleId, Integer intervalType, Long volumeId, String keyword);
+    Pair<List<SnapshotPolicyVO>, Integer> listSnapshotPolicies(ListingScope scope, Long scheduleId, Integer intervalType, Long volumeId, String keyword);
 }

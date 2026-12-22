@@ -39,6 +39,8 @@ import javax.inject.Inject;
 import javax.naming.ConfigurationException;
 
 import com.cloud.utils.DomainHelper;
+import org.apache.cloudstack.acl.ListingRequest;
+import org.apache.cloudstack.acl.ListingScope;
 import org.apache.cloudstack.api.ApiCommandResourceType;
 import org.apache.cloudstack.api.ApiConstants;
 import org.apache.cloudstack.api.InternalIdentity;
@@ -826,9 +828,8 @@ public class BackupManagerImpl extends ManagerBase implements BackupManager {
             intervalTypeOrdinal = intervalType.ordinal();
         }
 
-        Pair<Long, List<Long>> accountIdDomainListPair = accountManager.validateAccountProjectAndDomainForListing(accountName, domainId, projectId);
-        Long accountId = accountIdDomainListPair.first();
-        List<Long> domainsList = accountIdDomainListPair.second();
+        ListingRequest listingRequest = new ListingRequest(accountName, domainId, projectId, cmd.isRecursive(), cmd.listAll());
+        ListingScope scope = accountManager.resolveListingScope(caller, listingRequest);
 
         if (vmId != null) {
             logger.debug("Searching for VM with ID [{}].", vmId);
@@ -840,29 +841,11 @@ public class BackupManagerImpl extends ManagerBase implements BackupManager {
             logger.debug("Checking caller's access to the VM.");
             accountManager.checkAccess(caller, null, true, vm);
 
-            accountId = vm.getAccountId();
-            domainsList.clear();
-            domainsList.add(vm.getDomainId());
+            scope = ListingScope.account(vm.getAccountId());
         }
 
-        if (domainsList.isEmpty()) {
-            if (accountName == null && projectId == null) {
-                logger.info("Defaulting schedule listing to the caller account's domain as it was not informed previously.");
-                domainsList.add(caller.getDomainId());
-            } else {
-                Account account = accountDao.findById(accountId);
-                logger.info("Defaulting schedule listing domain to [{}] as it is the domain of informed account [{}].", account.getDomainId(), account.getUuid());
-                domainsList.add(account.getDomainId());
-            }
-        }
-
-        boolean wasDomainInformed = domainId != null;
-        final Pair<Long, List<Long>> finalAccountIdDomainListPair = accountManager.finalizeListingFiltersBasedOnRecursiveAndListAll(cmd.isRecursive(), cmd.listAll(), wasDomainInformed, accountId, domainsList);
-        accountId = finalAccountIdDomainListPair.first();
-        domainsList = finalAccountIdDomainListPair.second();
-
-        logger.debug("Searching for backup schedules filtering by: domains {}, account [{}], interval type [{}], schedule ID: [{}], VM ID: [{}].", domainsList, accountId, strIntervalType, scheduleId, vmId);
-        Pair<List<BackupScheduleVO>, Integer> result = backupScheduleDao.listSchedules(accountId, domainsList, scheduleId, intervalTypeOrdinal, vmId, cmd.getQuiescevm(), cmd.getKeyword());
+        logger.debug("Searching for backup schedules filtering by: scope [{}], interval type [{}], schedule ID: [{}], VM ID: [{}].", scope, strIntervalType, scheduleId, vmId);
+        Pair<List<BackupScheduleVO>, Integer> result = backupScheduleDao.listSchedules(scope, scheduleId, intervalTypeOrdinal, vmId, cmd.getQuiescevm(), cmd.getKeyword());
         return new ArrayList<>(result.first());
     }
 

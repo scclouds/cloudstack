@@ -16,6 +16,7 @@
 // under the License.
 package org.apache.cloudstack.backup;
 
+import org.apache.cloudstack.acl.ListingScope;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -1940,16 +1941,7 @@ public class BackupManagerTest {
         BackupScheduleVO schedule2 = Mockito.mock(BackupScheduleVO.class);
         List<BackupScheduleVO> schedules = List.of(schedule1, schedule2);
 
-        SearchBuilder<BackupScheduleVO> searchBuilder = Mockito.mock(SearchBuilder.class);
-        SearchCriteria<BackupScheduleVO> searchCriteria = Mockito.mock(SearchCriteria.class);
-        BackupScheduleVO entity = Mockito.mock(BackupScheduleVO.class);
-
-        Mockito.when(backupScheduleDao.createSearchBuilder()).thenReturn(searchBuilder);
-        Mockito.when(searchBuilder.entity()).thenReturn(entity);
-        Mockito.when(searchBuilder.and(Mockito.anyString(), (Object) any(), Mockito.any())).thenReturn(searchBuilder);
-        Mockito.when(searchBuilder.create()).thenReturn(searchCriteria);
-
-        Mockito.when(backupScheduleDao.searchAndCount(Mockito.any(), Mockito.any())).thenReturn(new Pair<>(schedules, schedules.size()));
+        Mockito.when(backupScheduleDao.listSchedules(any(), any(), any(), any(), any(), any())).thenReturn(new Pair<>(schedules, schedules.size()));
         List<BackupSchedule> result = backupManager.listBackupSchedules(cmd);
 
         assertEquals(2, result.size());
@@ -1974,20 +1966,7 @@ public class BackupManagerTest {
         BackupScheduleVO schedule = Mockito.mock(BackupScheduleVO.class);
         List<BackupScheduleVO> schedules = List.of(schedule);
 
-        SearchBuilder<BackupScheduleVO> searchBuilder = Mockito.mock(SearchBuilder.class);
-        SearchCriteria<BackupScheduleVO> searchCriteria = Mockito.mock(SearchCriteria.class);
-        BackupScheduleVO entity = Mockito.mock(BackupScheduleVO.class);
-
-        Mockito.when(backupScheduleDao.createSearchBuilder()).thenReturn(searchBuilder);
-        Mockito.when(searchBuilder.create()).thenReturn(searchCriteria);
-        Mockito.when(searchBuilder.entity()).thenReturn(entity);
-        Mockito.when(searchBuilder.and(Mockito.anyString(), (Object) any(), Mockito.any())).thenReturn(searchBuilder);
-        Mockito.lenient().when(backupScheduleDao.search(Mockito.eq(searchCriteria), Mockito.any())).thenReturn(schedules);
-
-        Mockito.doNothing().when(accountManager).buildACLSearchBuilder(Mockito.any(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.anyList(), Mockito.any());
-        Mockito.doNothing().when(accountManager).buildACLSearchCriteria(Mockito.any(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.anyList(), Mockito.any());
-
-        Mockito.when(backupScheduleDao.searchAndCount(Mockito.any(), Mockito.any())).thenReturn(new Pair<>(schedules, schedules.size()));
+        Mockito.when(backupScheduleDao.listSchedules(any(), any(), any(), any(), any(), any())).thenReturn(new Pair<>(schedules, schedules.size()));
         List<BackupSchedule> result = backupManager.listBackupSchedules(cmd);
 
         assertEquals(1, result.size());
@@ -2147,6 +2126,48 @@ public class BackupManagerTest {
         assertTrue(result.contains(schedule2));
     }
 
+
+    @Test
+    public void listBackupSchedulesAppliesTheResolvedScope() {
+        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
+        Mockito.when(cmd.getVmId()).thenReturn(null);
+        Mockito.when(cmd.getId()).thenReturn(null);
+
+        ListingScope scope = ListingScope.domainTree(1L);
+        when(accountManager.resolveListingScope(any(), any())).thenReturn(scope);
+        BackupScheduleVO schedule = Mockito.mock(BackupScheduleVO.class);
+        when(backupScheduleDao.listSchedules(Mockito.eq(scope), any(), any(), any(), any(), any()))
+                .thenReturn(new Pair<>(List.of(schedule), 1));
+
+        assertEquals(List.of(schedule), backupManager.listBackupSchedules(cmd));
+    }
+
+    @Test
+    public void listBackupSchedulesNarrowsTheScopeToTheVmOwner() {
+        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
+        Mockito.when(cmd.getVmId()).thenReturn(5L);
+        Mockito.when(cmd.getId()).thenReturn(null);
+
+        VMInstanceVO vm = Mockito.mock(VMInstanceVO.class);
+        when(vm.getAccountId()).thenReturn(7L);
+        when(vmInstanceDao.findById(5L)).thenReturn(vm);
+        Mockito.doNothing().when(backupManager).validateBackupForZone(any());
+        when(accountManager.resolveListingScope(any(), any())).thenReturn(ListingScope.all());
+        when(backupScheduleDao.listSchedules(any(), any(), any(), any(), any(), any())).thenReturn(new Pair<>(List.of(), 0));
+
+        backupManager.listBackupSchedules(cmd);
+
+        Mockito.verify(accountManager).checkAccess(any(), Mockito.isNull(), Mockito.eq(true), Mockito.eq(vm));
+        Mockito.verify(backupScheduleDao).listSchedules(Mockito.eq(ListingScope.account(7L)), any(), any(), Mockito.eq(5L), any(), any());
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void listBackupSchedulesRejectsInvalidIntervalType() {
+        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
+        Mockito.when(cmd.getIntervalType()).thenReturn("ANNUALLY");
+
+        backupManager.listBackupSchedules(cmd);
+    }
 
     @Test
     public void testCanCreateInstanceFromBackupAcrossZonesSuccess() {

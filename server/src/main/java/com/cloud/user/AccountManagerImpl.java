@@ -55,6 +55,8 @@ import org.apache.cloudstack.acl.ApiKeyPairPermissionVO;
 import org.apache.cloudstack.acl.ApiKeyPairVO;
 import org.apache.cloudstack.acl.ControlledEntity;
 import org.apache.cloudstack.acl.InfrastructureEntity;
+import org.apache.cloudstack.acl.ListingRequest;
+import org.apache.cloudstack.acl.ListingScope;
 import org.apache.cloudstack.acl.QuerySelector;
 import org.apache.cloudstack.acl.Role;
 import org.apache.cloudstack.acl.RolePermission;
@@ -1754,109 +1756,91 @@ public class AccountManagerImpl extends ManagerBase implements AccountManager, M
     }
 
     @Override
-    public Long finalizeAccountIdAndCheckCallerAccess(String accountName, Long domainId, Long projectId) {
-        Account caller = getCurrentCallingAccount();
+    public ListingScope resolveListingScope(Account caller, ListingRequest request) {
+        String accountName = request.getAccountName();
+        Long domainId = request.getDomainId();
+        Long projectId = request.getProjectId();
 
-        Long accountId = finalizeAccountId(accountName, domainId, projectId, true);
-        Account owner = getAccount(accountId);
-        checkAccess(caller, null, true, owner);
-
-        return accountId;
-    }
-
-    @Override
-    public Pair<Long, List<Long>> validateAccountProjectAndDomainForListing(String accountName, Long domainId, Long projectId) {
         if (accountName != null && projectId != null) {
             throw new InvalidParameterValueException("Account and project ID can't be specified together");
         }
 
-        Account caller = CallContext.current().getCallingAccount();
-
-        Long accountId = caller.getAccountId();
-
-        if (accountName != null) {
-            logger.debug("Searching for account with name [{}].", accountName);
-            accountId = finalizeAccountIdAndCheckCallerAccess(accountName, domainId, null);
+        if (domainId != null) {
+            checkAccessToListingDomain(caller, domainId);
         }
 
         if (projectId != null) {
-            logger.debug("Searching for project with ID [{}]", projectId);
-            accountId = finalizeAccountIdAndCheckCallerAccess(null, null, projectId);
+            return resolveProjectListingScope(caller, projectId);
         }
 
-        List<Long> domainsList = new ArrayList<>();
+        if (accountName != null) {
+            return resolveAccountListingScope(caller, accountName, domainId);
+        }
+
+        if (caller.getType() == Account.Type.NORMAL) {
+            return ListingScope.account(caller.getId());
+        }
 
         if (domainId != null) {
-            logger.debug("Searching for domain with ID [{}].", domainId);
-            Domain domain = _domainDao.findById(domainId);
-
-            if (domain == null) {
-                logger.error("No valid domain was found with ID [{}].", domainId);
-                throw new InvalidParameterValueException(String.format("Unable to find domain with ID [%s]. Verify the informed domain and try again.", domainId));
-            }
-
-            logger.debug("Checking if user {} has access to domain [{}].", caller, domain.getName());
-            checkAccess(caller, domain);
-            domainsList.add(domainId);
+            return request.isRecursive() ? ListingScope.domainTree(domainId) : ListingScope.domain(domainId);
         }
 
-        return new Pair<>(accountId, domainsList);
+        return request.isListAll() ? resolveListAllScope(caller) : ListingScope.account(caller.getId());
     }
 
-    @Override
-    public Pair<Long, List<Long>> finalizeListingFiltersBasedOnRecursiveAndListAll(Boolean listRecursively, Boolean listAll, Boolean wasDomainInformed, Long accountId, List<Long> domainsList) {
-        long callerId = CallContext.current().getCallingAccountId();
-         Pair<Long, List<Long>> finalAccountAndDomainsList = new Pair<>(accountId, domainsList);
+    private void checkAccessToListingDomain(Account caller, Long domainId) {
+        Domain domain = _domainDao.findById(domainId);
 
-        if (!isAdmin(callerId)) {
-            logger.debug("Ignoring listAll or recursive listing because the caller is not Admin.");
-            return finalAccountAndDomainsList;
+        if (domain == null) {
+            throw new InvalidParameterValueException(String.format("Unable to find domain with ID [%s]. Verify the informed domain and try again.", domainId));
         }
 
-        if (listAll) {
-            return adaptFiltersToListAll(wasDomainInformed, finalAccountAndDomainsList);
-        }
-
-        if (listRecursively) {
-            return adaptFiltersForRecursiveListing(finalAccountAndDomainsList.second());
-        }
-
-        return finalAccountAndDomainsList;
+        checkAccess(caller, domain);
     }
 
-    @Override
-    public Pair<Long, List<Long>> adaptFiltersForRecursiveListing(List<Long> domainList) {
-        logger.debug("Removing account filter because recursive listing was requested.");
+    private ListingScope resolveProjectListingScope(Account caller, Long projectId) {
+        if (projectId == -1L) {
+            List<Long> projectAccountIds = _projectMgr.listPermittedProjectAccounts(caller.getId());
+            return projectAccountIds.isEmpty() ? ListingScope.none() : ListingScope.accounts(projectAccountIds);
+        }
 
-        Long listDomain = domainList.get(0);
-        logger.debug("Fetching all subdomains of domain [{}] to include them in the search.", listDomain);
-        domainList = _domainDao.getDomainAndChildrenIds(listDomain);
+        Project project = _projectMgr.getProject(projectId);
 
-        return new Pair<>(null, domainList);
+        if (project == null) {
+            throw new InvalidParameterValueException(String.format("Unable to find project with ID [%s].", projectId));
+        }
+
+        if (!_projectMgr.canAccessProjectAccount(caller, project.getProjectAccountId())) {
+            throw new PermissionDeniedException(String.format("Account [%s] cannot access project [%s].", caller.getUuid(), project.getUuid()));
+        }
+
+        return ListingScope.account(project.getProjectAccountId());
     }
 
-    @Override
-    public Pair<Long, List<Long>> adaptFiltersToListAll(Boolean wasDomainInformed, Pair<Long, List<Long>> currentAccountAndDomainList) {
-        Account caller = CallContext.current().getCallingAccount();
-        Long accountId = currentAccountAndDomainList.first();
-        List<Long> domainsList = currentAccountAndDomainList.second();
+    private ListingScope resolveAccountListingScope(Account caller, String accountName, Long domainId) {
+        Long accountDomainId = domainId != null ? domainId : Long.valueOf(caller.getDomainId());
+        Account account = _accountDao.findActiveAccount(accountName, accountDomainId);
 
-        if (!accountId.equals(caller.getAccountId())) {
-            logger.debug("Ignoring listAll because the selected account for listing is not the caller.");
-            return new Pair<>(accountId, domainsList);
+        if (account == null || account.getType() == Account.Type.PROJECT) {
+            throw new InvalidParameterValueException(String.format("Unable to find account with name [%s] in domain with ID [%s].", accountName, accountDomainId));
         }
 
-        if (caller.getType().equals(Account.Type.ADMIN) && !wasDomainInformed) {
-            logger.debug("Removing account and domains filters as no parameter was informed except listall and the caller is a ROOT admin.");
-            domainsList.clear();
-        }
+        checkAccess(caller, null, false, account);
 
-        if (caller.getType().equals(Account.Type.DOMAIN_ADMIN) && !wasDomainInformed) {
-            logger.debug("Removing account filter and filtering schedules in the caller's domain and its children, as the caller is a domain admin and listall was informed.");
-            domainsList = _domainDao.getDomainAndChildrenIds(caller.getDomainId());
-        }
+        return ListingScope.account(account.getId());
+    }
 
-        return new Pair<>(null, domainsList);
+    private ListingScope resolveListAllScope(Account caller) {
+        switch (caller.getType()) {
+            case ADMIN:
+            case READ_ONLY_ADMIN:
+                return ListingScope.all();
+            case DOMAIN_ADMIN:
+            case RESOURCE_DOMAIN_ADMIN:
+                return ListingScope.domainTree(caller.getDomainId());
+            default:
+                return ListingScope.account(caller.getId());
+        }
     }
 
     protected void checkCallerApiPermissionsForUserOrAccountOperations(Account userAccount) {

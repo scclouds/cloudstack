@@ -16,8 +16,10 @@
 // under the License.
 package com.cloud.storage.dao;
 
+import java.util.Collections;
 import java.util.List;
 
+import com.cloud.domain.dao.DomainDao;
 import com.cloud.storage.VolumeVO;
 import org.springframework.stereotype.Component;
 
@@ -32,11 +34,15 @@ import com.cloud.utils.db.JoinBuilder.JoinType;
 
 import javax.annotation.PostConstruct;
 import javax.inject.Inject;
+import org.apache.cloudstack.acl.ListingScope;
+import org.apache.cloudstack.acl.ListingScopeSearchHelper;
 
 @Component
 public class SnapshotPolicyDaoImpl extends GenericDaoBase<SnapshotPolicyVO, Long> implements SnapshotPolicyDao {
     @Inject
     private VolumeDao volumeDao;
+    @Inject
+    private DomainDao domainDao;
 
     private SearchBuilder<SnapshotPolicyVO> VolumeIdSearch;
     private SearchBuilder<SnapshotPolicyVO> VolumeIdIntervalSearch;
@@ -65,16 +71,16 @@ public class SnapshotPolicyDaoImpl extends GenericDaoBase<SnapshotPolicyVO, Long
         ActivePolicySearch.done();
 
         SnapshotPolicyListingSearch = createSearchBuilder();
-        SnapshotPolicyListingSearch.and("account_id", SnapshotPolicyListingSearch.entity().getAccountId(), SearchCriteria.Op.EQ);
-        SnapshotPolicyListingSearch.and("domain_ids", SnapshotPolicyListingSearch.entity().getDomainId(), SearchCriteria.Op.IN);
+        SnapshotPolicyListingSearch.and(ListingScopeSearchHelper.ACCOUNT_IDS, SnapshotPolicyListingSearch.entity().getAccountId(), SearchCriteria.Op.IN);
+        SnapshotPolicyListingSearch.and(ListingScopeSearchHelper.DOMAIN_IDS, SnapshotPolicyListingSearch.entity().getDomainId(), SearchCriteria.Op.IN);
         SnapshotPolicyListingSearch.and("id", SnapshotPolicyListingSearch.entity().getId(), SearchCriteria.Op.EQ);
         SnapshotPolicyListingSearch.and("interval_type", SnapshotPolicyListingSearch.entity().getInterval(), SearchCriteria.Op.EQ);
         SnapshotPolicyListingSearch.and("volume_id", SnapshotPolicyListingSearch.entity().getVolumeId(), SearchCriteria.Op.EQ);
         SnapshotPolicyListingSearch.done();
 
         SnapshotPolicyListingWithVolumeNameSearch = createSearchBuilder();
-        SnapshotPolicyListingWithVolumeNameSearch.and("account_id", SnapshotPolicyListingWithVolumeNameSearch.entity().getAccountId(), SearchCriteria.Op.EQ);
-        SnapshotPolicyListingWithVolumeNameSearch.and("domain_ids", SnapshotPolicyListingWithVolumeNameSearch.entity().getDomainId(), SearchCriteria.Op.IN);
+        SnapshotPolicyListingWithVolumeNameSearch.and(ListingScopeSearchHelper.ACCOUNT_IDS, SnapshotPolicyListingWithVolumeNameSearch.entity().getAccountId(), SearchCriteria.Op.IN);
+        SnapshotPolicyListingWithVolumeNameSearch.and(ListingScopeSearchHelper.DOMAIN_IDS, SnapshotPolicyListingWithVolumeNameSearch.entity().getDomainId(), SearchCriteria.Op.IN);
         SnapshotPolicyListingWithVolumeNameSearch.and("id", SnapshotPolicyListingWithVolumeNameSearch.entity().getId(), SearchCriteria.Op.EQ);
         SnapshotPolicyListingWithVolumeNameSearch.and("interval_type", SnapshotPolicyListingWithVolumeNameSearch.entity().getInterval(), SearchCriteria.Op.EQ);
         SnapshotPolicyListingWithVolumeNameSearch.and("volume_id", SnapshotPolicyListingWithVolumeNameSearch.entity().getVolumeId(), SearchCriteria.Op.EQ);
@@ -121,17 +127,17 @@ public class SnapshotPolicyDaoImpl extends GenericDaoBase<SnapshotPolicyVO, Long
     }
 
     @Override
-    public Pair<List<SnapshotPolicyVO>, Integer> listSnapshotPolicies(Long accountId, List<Long> domainIds, Long scheduleId, Integer intervalType, Long volumeId, String keyword) {
+    public Pair<List<SnapshotPolicyVO>, Integer> listSnapshotPolicies(ListingScope scope, Long scheduleId, Integer intervalType, Long volumeId, String keyword) {
+        if (scope.getKind() == ListingScope.Kind.NONE) {
+            return new Pair<>(Collections.emptyList(), 0);
+        }
+
         SearchCriteria<SnapshotPolicyVO> sc = (keyword != null && !keyword.isEmpty()) ? SnapshotPolicyListingWithVolumeNameSearch.create() : SnapshotPolicyListingSearch.create();
 
-        sc.setParametersIfNotNull("account_id", accountId);
+        ListingScopeSearchHelper.applyScope(sc, scope, domainDao);
         sc.setParametersIfNotNull("id", scheduleId);
         sc.setParametersIfNotNull("interval_type", intervalType);
         sc.setParametersIfNotNull("volume_id", volumeId);
-
-        if (!domainIds.isEmpty()) {
-            sc.setParameters("domain_ids", domainIds.toArray());
-        }
 
         if (keyword != null && !keyword.isEmpty()) {
             sc.setJoinParametersIfNotNull("volumeJoin", "name", "%" + keyword + "%");
