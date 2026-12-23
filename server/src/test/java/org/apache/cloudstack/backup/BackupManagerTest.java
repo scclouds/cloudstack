@@ -16,6 +16,7 @@
 // under the License.
 package org.apache.cloudstack.backup;
 
+import org.apache.cloudstack.acl.ListingRequest;
 import org.apache.cloudstack.acl.ListingScope;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -100,6 +101,7 @@ import com.cloud.event.ActionEventUtils;
 import com.cloud.event.EventTypes;
 import com.cloud.event.UsageEventUtils;
 import com.cloud.exception.InvalidParameterValueException;
+import com.cloud.exception.PermissionDeniedException;
 import com.cloud.exception.ResourceAllocationException;
 import com.cloud.host.HostVO;
 import com.cloud.host.dao.HostDao;
@@ -1973,31 +1975,65 @@ public class BackupManagerTest {
         assertTrue(result.contains(schedule));
     }
 
-        @Test
+    @Test
     public void listBackupSchedulesTestSucceeded() {
         ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
         Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
+        Mockito.when(cmd.getId()).thenReturn(3L);
+        Mockito.when(cmd.getIntervalType()).thenReturn(DateUtil.IntervalType.DAILY.name());
+        Mockito.when(cmd.getQuiescevm()).thenReturn(true);
+        Mockito.when(cmd.getKeyword()).thenReturn("keyword");
+        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
+
+        ListingScope scope = ListingScope.account(2L);
+        Mockito.when(accountManager.resolveListingScope(Mockito.any(), Mockito.any())).thenReturn(scope);
+
+        List<BackupScheduleVO> schedules = List.of(Mockito.mock(BackupScheduleVO.class), Mockito.mock(BackupScheduleVO.class));
+        Mockito.when(backupScheduleDao.listSchedules(scope, 3L, DateUtil.IntervalType.DAILY.ordinal(), null, true, "keyword"))
+                .thenReturn(new Pair<>(schedules, schedules.size()));
+
+        assertEquals(schedules, backupManager.listBackupSchedules(cmd));
+    }
+
+    @Test
+    public void listBackupSchedulesTestResolvesScopeFromCommandParameters() {
+        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
+        Mockito.when(cmd.getVmId()).thenReturn(null);
+        Mockito.when(cmd.getAccountName()).thenReturn("account");
+        Mockito.when(cmd.getDomainId()).thenReturn(4L);
+        Mockito.when(cmd.getProjectId()).thenReturn(5L);
+        Mockito.when(cmd.isRecursive()).thenReturn(true);
         Mockito.when(cmd.listAll()).thenReturn(true);
 
         Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
         CallContext.register(Mockito.mock(User.class), caller);
 
-        BackupScheduleVO schedule1 = Mockito.mock(BackupScheduleVO.class);
-        BackupScheduleVO schedule2 = Mockito.mock(BackupScheduleVO.class);
-        List<BackupScheduleVO> schedules = List.of(schedule1, schedule2);
+        Mockito.when(backupScheduleDao.listSchedules(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(List.of(), 0));
 
-        Mockito.when(backupScheduleDaoMock.listSchedules(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(schedules, schedules.size()));
+        backupManager.listBackupSchedules(cmd);
 
-        List<BackupSchedule> result = backupManager.listBackupSchedules(cmd);
+        ArgumentCaptor<ListingRequest> requestCaptor = ArgumentCaptor.forClass(ListingRequest.class);
+        Mockito.verify(accountManager).resolveListingScope(Mockito.eq(caller), requestCaptor.capture());
+        ListingRequest request = requestCaptor.getValue();
+        assertEquals("account", request.getAccountName());
+        assertEquals(Long.valueOf(4L), request.getDomainId());
+        assertEquals(Long.valueOf(5L), request.getProjectId());
+        assertTrue(request.isRecursive());
+        assertTrue(request.isListAll());
+    }
 
-        assertEquals(schedules.size(), result.size());
-        assertTrue(result.contains(schedule1));
-        assertTrue(result.contains(schedule2));
+    @Test
+    public void listBackupSchedulesTestDoesNotSearchWhenScopeResolutionFails() {
+        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
+        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
+
+        PermissionDeniedException denied = new PermissionDeniedException("denied");
+        Mockito.when(accountManager.resolveListingScope(Mockito.any(), Mockito.any())).thenThrow(denied);
+
+        PermissionDeniedException thrown = Assert.assertThrows(PermissionDeniedException.class, () -> backupManager.listBackupSchedules(cmd));
+
+        Assert.assertSame(denied, thrown);
+        Mockito.verify(backupScheduleDao, Mockito.never()).listSchedules(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @Test(expected = InvalidParameterValueException.class)
@@ -2010,122 +2046,10 @@ public class BackupManagerTest {
         Mockito.when(cmd.getIntervalType()).thenReturn("ANNUALLY");
 
         Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
         CallContext.register(Mockito.mock(User.class), caller);
 
         backupManager.listBackupSchedules(cmd);
     }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listBackupSchedulesTestInvalidDomain() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(1L);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        Mockito.when(domainDao.findById(Mockito.anyLong())).thenReturn(null);
-
-        backupManager.listBackupSchedules(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listBackupSchedulesTestUnpermittedDomainAndProject() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(1L);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(1L);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        backupManager.listBackupSchedules(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listBackupSchedulesTestUnpermittedAccountAndProject() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(1L);
-        Mockito.when(cmd.getAccountName()).thenReturn("account");
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        backupManager.listBackupSchedules(cmd);
-    }
-
-    @Test
-    public void listBackupSchedulesTestListAllRootAdminSucceeded() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-        Mockito.when(cmd.getAccountName()).thenReturn(null);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        Mockito.when(caller.getType()).thenReturn(Account.Type.ADMIN);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        Mockito.when(cmd.listAll()).thenReturn(true);
-        Mockito.when(accountManager.isAdmin(Mockito.any())).thenReturn(true);
-
-        BackupScheduleVO schedule1 = Mockito.mock(BackupScheduleVO.class);
-        BackupScheduleVO schedule2 = Mockito.mock(BackupScheduleVO.class);
-        List<BackupScheduleVO> schedules = List.of(schedule1, schedule2);
-
-        Mockito.when(backupScheduleDaoMock.listSchedules(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(schedules, schedules.size()));
-
-        List<BackupSchedule> result = backupManager.listBackupSchedules(cmd);
-
-        Mockito.verify(accountManager, Mockito.times(1)).isAdmin(Mockito.any());
-        assertEquals(schedules.size(), result.size());
-        assertTrue(result.contains(schedule1));
-        assertTrue(result.contains(schedule2));
-    }
-
-    @Test
-    public void listBackupSchedulesTestListAllDomainAdminSucceeded() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getVmId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-        Mockito.when(cmd.getAccountName()).thenReturn(null);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        Mockito.when(caller.getType()).thenReturn(Account.Type.DOMAIN_ADMIN);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        when(cmd.listAll()).thenReturn(true);
-        when(accountManager.isAdmin(Mockito.any())).thenReturn(true);
-
-        BackupScheduleVO schedule1 = Mockito.mock(BackupScheduleVO.class);
-        BackupScheduleVO schedule2 = Mockito.mock(BackupScheduleVO.class);
-        List<BackupScheduleVO> schedules = List.of(schedule1, schedule2);
-
-        Mockito.when(backupScheduleDaoMock.listSchedules(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(schedules, schedules.size()));
-
-        List<BackupSchedule> result = backupManager.listBackupSchedules(cmd);
-
-        Mockito.verify(accountManager, Mockito.times(1)).isAdmin(Mockito.any());
-        assertEquals(schedules.size(), result.size());
-        assertTrue(result.contains(schedule1));
-        assertTrue(result.contains(schedule2));
-    }
-
 
     @Test
     public void listBackupSchedulesAppliesTheResolvedScope() {
@@ -2159,14 +2083,6 @@ public class BackupManagerTest {
 
         Mockito.verify(accountManager).checkAccess(any(), Mockito.isNull(), Mockito.eq(true), Mockito.eq(vm));
         Mockito.verify(backupScheduleDao).listSchedules(Mockito.eq(ListingScope.account(7L)), any(), any(), Mockito.eq(5L), any(), any());
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listBackupSchedulesRejectsInvalidIntervalType() {
-        ListBackupScheduleCmd cmd = Mockito.mock(ListBackupScheduleCmd.class);
-        Mockito.when(cmd.getIntervalType()).thenReturn("ANNUALLY");
-
-        backupManager.listBackupSchedules(cmd);
     }
 
     @Test

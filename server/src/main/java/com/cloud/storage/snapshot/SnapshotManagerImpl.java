@@ -1407,7 +1407,7 @@ public class SnapshotManagerImpl extends MutualExclusiveIdsManagerBase implement
             DateUtil.IntervalType intervalType = DateUtil.IntervalType.getIntervalType(strIntervalType);
 
             if (intervalType == null) {
-                logger.error("The informed interval type [{}] was invalid, thus an exception is being thrown.");
+                logger.error("The informed interval type [{}] was invalid, thus an exception is being thrown.", strIntervalType);
                 throw new InvalidParameterValueException(String.format("No valid interval type was found for [%s].", strIntervalType));
             }
 

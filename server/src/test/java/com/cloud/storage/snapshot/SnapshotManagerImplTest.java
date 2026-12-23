@@ -16,6 +16,7 @@
 // under the License.
 package com.cloud.storage.snapshot;
 
+import org.apache.cloudstack.acl.ListingRequest;
 import org.apache.cloudstack.acl.ListingScope;
 import com.cloud.dc.DataCenter;
 import com.cloud.dc.DataCenterVO;
@@ -41,6 +42,7 @@ import com.cloud.user.AccountVO;
 import com.cloud.user.ResourceLimitService;
 import com.cloud.user.User;
 import com.cloud.user.dao.AccountDao;
+import com.cloud.utils.DateUtil;
 import com.cloud.utils.Pair;
 
 import org.apache.cloudstack.api.command.user.snapshot.DeleteSnapshotPoliciesCmd;
@@ -63,6 +65,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -493,32 +496,67 @@ public class SnapshotManagerImplTest {
         Assert.assertEquals(Integer.valueOf(1), result.second());
     }
 
-        @Test
+    @Test
     public void listSnapshotPoliciesTestSucceeded() {
         ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
         Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getAccountName()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
+        Mockito.when(cmd.getId()).thenReturn(3L);
+        Mockito.when(cmd.getIntervalType()).thenReturn(DateUtil.IntervalType.DAILY.name());
+        Mockito.when(cmd.getKeyword()).thenReturn("keyword");
+        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
 
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(1L);
-        CallContext.register(Mockito.mock(User.class), caller);
+        ListingScope scope = ListingScope.account(2L);
+        Mockito.when(accountManager.resolveListingScope(Mockito.any(), Mockito.any())).thenReturn(scope);
 
-        SnapshotPolicyVO policy1 = Mockito.mock(SnapshotPolicyVO.class);
-        SnapshotPolicyVO policy2 = Mockito.mock(SnapshotPolicyVO.class);
-        List<SnapshotPolicyVO> mockPolicies = List.of(policy1, policy2);
-        Pair<List<SnapshotPolicyVO>, Integer> responsePair = new Pair<>(mockPolicies, mockPolicies.size());
-
-        Mockito.when(snapshotPolicyDao.listSnapshotPolicies(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(responsePair);
+        List<SnapshotPolicyVO> policies = List.of(Mockito.mock(SnapshotPolicyVO.class), Mockito.mock(SnapshotPolicyVO.class));
+        Mockito.when(snapshotPolicyDao.listSnapshotPolicies(scope, 3L, DateUtil.IntervalType.DAILY.ordinal(), null, "keyword"))
+                .thenReturn(new Pair<>(policies, policies.size()));
 
         Pair<List<? extends SnapshotPolicy>, Integer> result = snapshotManager.listSnapshotPolicies(cmd);
 
-        Assert.assertNotNull(result);
-        Assert.assertEquals(2, result.first().size());
+        Assert.assertEquals(policies, result.first());
         Assert.assertEquals(Integer.valueOf(2), result.second());
-        Assert.assertEquals(mockPolicies, result.first());
+    }
+
+    @Test
+    public void listSnapshotPoliciesTestResolvesScopeFromCommandParameters() {
+        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
+        Mockito.when(cmd.getVolumeId()).thenReturn(null);
+        Mockito.when(cmd.getAccountName()).thenReturn("account");
+        Mockito.when(cmd.getDomainId()).thenReturn(4L);
+        Mockito.when(cmd.getProjectId()).thenReturn(5L);
+        Mockito.when(cmd.isRecursive()).thenReturn(true);
+        Mockito.when(cmd.listAll()).thenReturn(true);
+
+        Account caller = Mockito.mock(Account.class);
+        CallContext.register(Mockito.mock(User.class), caller);
+
+        Mockito.when(snapshotPolicyDao.listSnapshotPolicies(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(List.of(), 0));
+
+        snapshotManager.listSnapshotPolicies(cmd);
+
+        ArgumentCaptor<ListingRequest> requestCaptor = ArgumentCaptor.forClass(ListingRequest.class);
+        Mockito.verify(accountManager).resolveListingScope(Mockito.eq(caller), requestCaptor.capture());
+        ListingRequest request = requestCaptor.getValue();
+        Assert.assertEquals("account", request.getAccountName());
+        Assert.assertEquals(Long.valueOf(4L), request.getDomainId());
+        Assert.assertEquals(Long.valueOf(5L), request.getProjectId());
+        Assert.assertTrue(request.isRecursive());
+        Assert.assertTrue(request.isListAll());
+    }
+
+    @Test
+    public void listSnapshotPoliciesTestDoesNotSearchWhenScopeResolutionFails() {
+        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
+        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
+
+        PermissionDeniedException denied = new PermissionDeniedException("denied");
+        Mockito.when(accountManager.resolveListingScope(Mockito.any(), Mockito.any())).thenThrow(denied);
+
+        PermissionDeniedException thrown = Assert.assertThrows(PermissionDeniedException.class, () -> snapshotManager.listSnapshotPolicies(cmd));
+
+        Assert.assertSame(denied, thrown);
+        Mockito.verify(snapshotPolicyDao, Mockito.never()).listSnapshotPolicies(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
     }
 
     @Test(expected = InvalidParameterValueException.class)
@@ -531,55 +569,6 @@ public class SnapshotManagerImplTest {
         Mockito.when(cmd.getIntervalType()).thenReturn("ANNUALLY");
 
         Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        snapshotManager.listSnapshotPolicies(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listSnapshotPoliciesTestUnpermittedDomainAndProject() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(1L);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(1L);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        snapshotManager.listSnapshotPolicies(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listSnapshotPoliciesTestInvalidDomain() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(1L);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-
-        Mockito.when(domainDao.findById(Mockito.any())).thenReturn(null);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        snapshotManager.listSnapshotPolicies(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listSnapshotPoliciesTestUnpermittedAccountAndProject() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getAccountName()).thenReturn("account");
-        Mockito.when(cmd.getProjectId()).thenReturn(1L);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
         CallContext.register(Mockito.mock(User.class), caller);
 
         snapshotManager.listSnapshotPolicies(cmd);
@@ -594,85 +583,12 @@ public class SnapshotManagerImplTest {
         Mockito.when(cmd.getProjectId()).thenReturn(null);
 
         Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
         CallContext.register(Mockito.mock(User.class), caller);
 
         Mockito.when(volumeDao.findById(Mockito.any())).thenReturn(null);
 
         snapshotManager.listSnapshotPolicies(cmd);
     }
-
-    @Test
-    public void listSnapshotPoliciesTestListAllRootAdmin() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(1L);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-        Mockito.when(cmd.getAccountName()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.listAll()).thenReturn(true);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        Mockito.when(caller.getType()).thenReturn(Account.Type.ADMIN);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        Mockito.when(accountManager.isAdmin(Mockito.any())).thenReturn(true);
-
-        SnapshotPolicyVO policy1 = Mockito.mock(SnapshotPolicyVO.class);
-        SnapshotPolicyVO policy2 = Mockito.mock(SnapshotPolicyVO.class);
-        List<SnapshotPolicyVO> mockPolicies = List.of(policy1, policy2);
-
-        Mockito.when(snapshotPolicyDao.listSnapshotPolicies(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(mockPolicies, 2));
-
-        Pair<List<? extends SnapshotPolicy>, Integer> result = snapshotManager.listSnapshotPolicies(cmd);
-
-        Mockito.verify(accountManager, Mockito.times(1)).isAdmin(Mockito.any());
-        Assert.assertNotNull(result);
-        Assert.assertEquals(2, result.first().size());
-        Assert.assertEquals(Integer.valueOf(2), result.second());
-        Assert.assertEquals(mockPolicies, result.first());
-    }
-
-    @Test
-    public void listSnapshotPoliciesTestListAllDomainAdmin() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(1L);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getId()).thenReturn(null);
-        Mockito.when(cmd.getProjectId()).thenReturn(null);
-        Mockito.when(cmd.getDomainId()).thenReturn(null);
-        Mockito.when(cmd.getVolumeId()).thenReturn(null);
-        Mockito.when(cmd.listAll()).thenReturn(true);
-
-        Account caller = Mockito.mock(Account.class);
-        Mockito.when(caller.getId()).thenReturn(2L);
-        Mockito.when(caller.getType()).thenReturn(Account.Type.DOMAIN_ADMIN);
-        CallContext.register(Mockito.mock(User.class), caller);
-
-        Mockito.when(accountManager.isAdmin(Mockito.any())).thenReturn(true);
-
-        SnapshotPolicyVO policy1 = Mockito.mock(SnapshotPolicyVO.class);
-        SnapshotPolicyVO policy2 = Mockito.mock(SnapshotPolicyVO.class);
-        List<SnapshotPolicyVO> mockPolicies = List.of(policy1, policy2);
-
-        Mockito.when(snapshotPolicyDao.listSnapshotPolicies(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(new Pair<>(mockPolicies, 2));
-
-        List<Long> domainsList = List.of(1L, 2L, 3L);
-        Mockito.when(domainDao.getDomainAndChildrenIds(Mockito.anyLong())).thenReturn(domainsList);
-
-        Pair<List<? extends SnapshotPolicy>, Integer> result = snapshotManager.listSnapshotPolicies(cmd);
-
-        Mockito.verify(accountManager, Mockito.times(1)).isAdmin(Mockito.any());
-        Mockito.verify(domainDao, Mockito.times(1)).getDomainAndChildrenIds(Mockito.anyLong());
-        Assert.assertNotNull(result);
-        Assert.assertEquals(2, result.first().size());
-        Assert.assertEquals(Integer.valueOf(2), result.second());
-        Assert.assertEquals(mockPolicies, result.first());
-    }
-
 
     @Test
     public void listSnapshotPoliciesAppliesTheResolvedScope() {
@@ -712,24 +628,6 @@ public class SnapshotManagerImplTest {
 
         Mockito.verify(accountManager).checkAccess(caller, null, true, volume);
         Mockito.verify(snapshotPolicyDao).listSnapshotPolicies(Mockito.eq(ListingScope.account(7L)), Mockito.any(), Mockito.any(), Mockito.eq(5L), Mockito.any());
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listSnapshotPoliciesRejectsUnknownVolume() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getVolumeId()).thenReturn(5L);
-        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
-
-        snapshotManager.listSnapshotPolicies(cmd);
-    }
-
-    @Test(expected = InvalidParameterValueException.class)
-    public void listSnapshotPoliciesRejectsInvalidIntervalType() {
-        ListSnapshotPoliciesCmd cmd = Mockito.mock(ListSnapshotPoliciesCmd.class);
-        Mockito.when(cmd.getIntervalType()).thenReturn("ANNUALLY");
-        CallContext.register(Mockito.mock(User.class), Mockito.mock(Account.class));
-
-        snapshotManager.listSnapshotPolicies(cmd);
     }
 
     @Test
