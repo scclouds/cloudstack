@@ -59,10 +59,12 @@ import org.apache.cloudstack.api.ApiConstants.VMDetails;
 import org.apache.cloudstack.api.BaseResponseWithAssociatedNetwork;
 import org.apache.cloudstack.api.ResponseGenerator;
 import org.apache.cloudstack.api.ResponseObject.ResponseView;
+import org.apache.cloudstack.api.command.user.job.CancelAsyncJobCmd;
 import org.apache.cloudstack.api.command.user.job.QueryAsyncJobResultCmd;
 import org.apache.cloudstack.api.response.ASNRangeResponse;
 import org.apache.cloudstack.api.response.ASNumberResponse;
 import org.apache.cloudstack.api.response.AccountResponse;
+import org.apache.cloudstack.api.response.ApiKeyPairResponse;
 import org.apache.cloudstack.api.response.ApplicationLoadBalancerInstanceResponse;
 import org.apache.cloudstack.api.response.ApplicationLoadBalancerResponse;
 import org.apache.cloudstack.api.response.ApplicationLoadBalancerRuleResponse;
@@ -121,7 +123,6 @@ import org.apache.cloudstack.api.response.IpRangeResponse;
 import org.apache.cloudstack.api.response.Ipv4RouteResponse;
 import org.apache.cloudstack.api.response.Ipv6RouteResponse;
 import org.apache.cloudstack.api.response.IsolationMethodResponse;
-import org.apache.cloudstack.api.response.ApiKeyPairResponse;
 import org.apache.cloudstack.api.response.LBHealthCheckPolicyResponse;
 import org.apache.cloudstack.api.response.LBHealthCheckResponse;
 import org.apache.cloudstack.api.response.LBStickinessPolicyResponse;
@@ -226,6 +227,8 @@ import org.apache.cloudstack.network.lb.ApplicationLoadBalancerRule;
 import org.apache.cloudstack.region.PortableIp;
 import org.apache.cloudstack.region.PortableIpRange;
 import org.apache.cloudstack.region.Region;
+import org.apache.cloudstack.resourcedetail.VpcDetailVO;
+import org.apache.cloudstack.resourcedetail.dao.VpcDetailsDao;
 import org.apache.cloudstack.secstorage.heuristics.Heuristic;
 import org.apache.cloudstack.storage.datastore.db.ObjectStoreDao;
 import org.apache.cloudstack.storage.datastore.db.ObjectStoreVO;
@@ -241,13 +244,17 @@ import org.apache.cloudstack.usage.Usage;
 import org.apache.cloudstack.usage.UsageService;
 import org.apache.cloudstack.usage.UsageTypes;
 import org.apache.cloudstack.vm.UnmanagedInstanceTO;
+import org.apache.cloudstack.resourcedetail.FirewallRuleDetailVO;
+import org.apache.cloudstack.resourcedetail.dao.FirewallRuleDetailsDao;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.math.NumberUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import com.cloud.agent.api.VgpuTypesInfo;
+import com.cloud.api.query.ResourceIdSupport;
 import com.cloud.api.query.ViewResponseHelper;
 import com.cloud.api.query.dao.UserVmJoinDao;
 import com.cloud.api.query.vo.AccountJoinVO;
@@ -264,7 +271,6 @@ import com.cloud.api.query.vo.NetworkOfferingJoinVO;
 import com.cloud.api.query.vo.ProjectAccountJoinVO;
 import com.cloud.api.query.vo.ProjectInvitationJoinVO;
 import com.cloud.api.query.vo.ProjectJoinVO;
-import com.cloud.api.query.ResourceIdSupport;
 import com.cloud.api.query.vo.ResourceTagJoinVO;
 import com.cloud.api.query.vo.SecurityGroupJoinVO;
 import com.cloud.api.query.vo.ServiceOfferingJoinVO;
@@ -469,6 +475,8 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
     private static final DecimalFormat s_percentFormat = new DecimalFormat("##.##");
 
     @Inject
+    private FirewallRuleDetailsDao firewallRuleDetailsDao;
+    @Inject
     private EntityManager _entityMgr;
     @Inject
     private UsageService _usageSvc;
@@ -500,6 +508,8 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
     private IPAddressDao userIpAddressDao;
     @Inject
     NetworkDetailsDao networkDetailsDao;
+    @Inject
+    VpcDetailsDao vpcDetailsDao;
     @Inject
     private VMSnapshotDao vmSnapshotDao;
     @Inject
@@ -549,6 +559,9 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
     ResourceIconManager resourceIconManager;
     @Inject
     AsyncJobDao asyncJobDao;
+    @Inject
+    NetworkModel networkModel;
+
 
     public static String getPrettyDomainPath(String path) {
         if (path == null) {
@@ -567,6 +580,18 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
 
     @Inject
     private DomainDao domainDao;
+
+    @Inject
+    private com.cloud.vm.dao.InstanceBootGroupDao instanceBootGroupDao;
+
+    @Inject
+    private com.cloud.vm.dao.InstanceBootGroupMemberDao instanceBootGroupMemberDao;
+
+    @Inject
+    private com.cloud.vm.dao.UserVmDao userVmDao;
+
+    @Inject
+    private com.cloud.vm.dao.InstanceGroupDao instanceGroupDao;
 
     @Override
     public UserResponse createUserResponse(User user) {
@@ -1280,7 +1305,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         }
     }
 
-    private void showVmInfoForSharedNetworks(boolean forVirtualNetworks, IpAddress ipAddr, IPAddressResponse ipResponse) {
+    protected void showVmInfoForSharedNetworks(boolean forVirtualNetworks, IpAddress ipAddr, IPAddressResponse ipResponse) {
         if (!forVirtualNetworks) {
             NicVO nic = ApiDBUtils.findByIp4AddressAndNetworkId(ipAddr.getAddress().toString(), ipAddr.getNetworkId());
 
@@ -1311,16 +1336,39 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
                     }
                 }
             } else if (nic.getVmType() == Type.DomainRouter) {
-                VirtualMachine vm = ApiDBUtils.findVMInstanceById(nic.getInstanceId());
-                if (vm != null) {
-                    ipResponse.setVirtualMachineId(vm.getUuid());
-                    ipResponse.setVirtualMachineName(vm.getHostName());
-                    ipResponse.setVirtualMachineType(vm.getType().toString());
+                ipResponse.setIsSystem(true);
+                // The lookup above returns either the router's nic or its placeholder, whichever the db returns first.
+                NicVO routerNic = nic;
+                if (nic.getReservationStrategy() == Nic.ReservationStrategy.PlaceHolder) {  // found a placeholder nic, get the router's real nic
+                    routerNic = ApiDBUtils.findNonPlaceHolderByIp4AddressAndNetworkId(ipAddr.getAddress().toString(), ipAddr.getNetworkId());
+                }
+                if (routerNic != null) {  // continue if we have the router's real nic, i.e. the router exists
+                    VirtualMachine vm = ApiDBUtils.findVMInstanceById(routerNic.getInstanceId());
+                    if (vm != null) {
+                        ipResponse.setVirtualMachineId(vm.getUuid());
+                        ipResponse.setVirtualMachineName(vm.getHostName());
+                        ipResponse.setVirtualMachineType(vm.getType().toString());
+                    }
                 }
             } else if (nic.getVmType().isUsedBySystem()) {
                 ipResponse.setIsSystem(true);
                 addSystemVmInfoToIpResponse(nic, ipResponse);
             }
+        }
+    }
+
+    private void setLbConnectionSettings(LoadBalancerResponse lbResponse, long lbRuleId) {
+        FirewallRuleDetailVO keepAlive = firewallRuleDetailsDao.findDetail(lbRuleId, LoadBalancer.KEEPALIVE);
+        if (keepAlive != null) {
+            lbResponse.setKeepAlive(Boolean.valueOf(keepAlive.getValue()));
+        }
+        FirewallRuleDetailVO idleTimeout = firewallRuleDetailsDao.findDetail(lbRuleId, LoadBalancer.IDLE_TIMEOUT);
+        if (idleTimeout != null) {
+            lbResponse.setIdleTimeout(NumberUtils.toLong(idleTimeout.getValue()));
+        }
+        FirewallRuleDetailVO keepAliveTimeout = firewallRuleDetailsDao.findDetail(lbRuleId, LoadBalancer.KEEPALIVE_TIMEOUT);
+        if (keepAliveTimeout != null) {
+            lbResponse.setKeepAliveTimeout(NumberUtils.toLong(keepAliveTimeout.getValue()));
         }
     }
 
@@ -1332,6 +1380,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         lbResponse.setDescription(loadBalancer.getDescription());
         List<String> cidrs = ApiDBUtils.findFirewallSourceCidrs(loadBalancer.getId());
         lbResponse.setCidrList(StringUtils.join(cidrs, ","));
+        setLbConnectionSettings(lbResponse, loadBalancer.getId());
 
         IPAddressVO publicIp = ApiDBUtils.findIpAddressById(loadBalancer.getSourceIpAddressId());
         lbResponse.setPublicIpId(publicIp.getUuid());
@@ -1586,7 +1635,6 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
     public InstanceGroupResponse createInstanceGroupResponse(InstanceGroup group) {
         InstanceGroupJoinVO vgroup = ApiDBUtils.newInstanceGroupView(group);
         return ApiDBUtils.newInstanceGroupResponse(vgroup);
-
     }
 
     @Override
@@ -2396,6 +2444,12 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         return createAsyncJobResponse(_jobMgr.queryJob(jobId, true));
     }
 
+    @Override
+    public AsyncJobResponse cancelJobResponse(CancelAsyncJobCmd cmd) {
+        AsyncJob job = _jobMgr.queryJob(cmd.getId(), true);
+        return createAsyncJobResponse(job);
+    }
+
     public AsyncJobResponse createAsyncJobResponse(AsyncJob job) {
         AsyncJobJoinVO vJob = ApiDBUtils.newAsyncJobView(job);
         return ApiDBUtils.newAsyncJobResponse(vJob);
@@ -2468,8 +2522,9 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         }
         if (so != null) {
             ServiceOffering soffering = ApiDBUtils.findServiceOfferingById(so);
-            if (soffering != null) {
+            if (soffering != null && _accountMgr.isRootAdmin(CallContext.current().getCallingAccountId())) {
                 response.setServiceOfferingId(soffering.getUuid());
+                response.setServiceOfferingName(soffering.getName());
             }
         }
         Map<Service, Set<Provider>> serviceProviderMap = ApiDBUtils.listNetworkOfferingServices(offering.getId());
@@ -2670,13 +2725,27 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
             response.setVlan(vlan);
         }
 
-        // return network details only to Root admin
+        int networkRate;
+        // return network details only to Root admin, and take the network rate from them to save a lookup
         if (view == ResponseView.Full) {
             Map<String, String> details = new HashMap<>();
             for (NetworkDetailVO detail: networkDetailsDao.listDetails(network.getId())) {
                 details.put(detail.getName(),detail.getValue());
             }
             response.setDetails(details);
+            networkRate = NumberUtils.toInt(details.get(ApiConstants.NETWORKRATE), -1);
+        } else {
+            NetworkDetailVO networkRateDetail = networkDetailsDao.findDetail(network.getId(), ApiConstants.NETWORKRATE);
+            networkRate = networkRateDetail != null ? NumberUtils.toInt(networkRateDetail.getValue(), -1) : -1;
+        }
+        response.setNetworkRate(networkRate > 0 ? networkRate : -1);
+
+        Pair<String, String> dnsZoneAndSubDomain = ApiDBUtils.findDnsZoneByNetworkId(network.getId());
+        if (StringUtils.isNotBlank(dnsZoneAndSubDomain.first())) {
+            response.setDnsZone(dnsZoneAndSubDomain.first());
+        }
+        if (StringUtils.isNotBlank(dnsZoneAndSubDomain.second())) {
+            response.setDnsSubdomain(dnsZoneAndSubDomain.second());
         }
 
         DataCenter zone = ApiDBUtils.findZoneById(network.getDataCenterId());
@@ -2979,8 +3048,21 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
             }
         }
 
-        Network network = ApiDBUtils.findNetworkById(fwRule.getNetworkId());
-        response.setNetworkId(network.getUuid());
+        Long networkId = fwRule.getNetworkId();
+        if (networkId != null) {
+            Network network = ApiDBUtils.findNetworkById(networkId);
+            if (network != null) {
+                response.setNetworkId(network.getUuid());
+            }
+        }
+
+        Long vpcId = fwRule.getVpcId();
+        if (vpcId != null) {
+            Vpc vpc = ApiDBUtils.findVpcById(vpcId);
+            if (vpc != null) {
+                response.setVpcId(vpc.getUuid());
+            }
+        }
 
         FirewallRule.State state = fwRule.getState();
         String stateToSet = state.toString();
@@ -3329,9 +3411,11 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         }
         response.setServices(services);
 
-        Provider serviceProvider = Provider.getProvider(result.getProviderName());
-        boolean canEnableIndividualServices = ApiDBUtils.canElementEnableIndividualServices(serviceProvider);
-        response.setCanEnableIndividualServices(canEnableIndividualServices);
+        Provider serviceProvider = networkModel.resolveProvider(result.getProviderName());
+        if (serviceProvider != null) {
+            boolean canEnableIndividualServices = ApiDBUtils.canElementEnableIndividualServices(serviceProvider);
+            response.setCanEnableIndividualServices(canEnableIndividualServices);
+        }
 
         response.setObjectName("networkserviceprovider");
         return response;
@@ -3586,6 +3670,9 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
             response.setVpcOfferingName(voff.getName());
             response.setVpcOfferingConserveMode(voff.isConserveMode());
         }
+        VpcDetailVO publicNetworkRateDetail = vpcDetailsDao.findDetail(vpc.getId(), ApiConstants.PUBLIC_NETWORK_RATE);
+        Integer publicNetworkRate = publicNetworkRateDetail != null ? NumberUtils.toInt(publicNetworkRateDetail.getValue(), -1) : null;
+        response.setPublicNetworkRate((publicNetworkRate == null || publicNetworkRate <= 0) ? -1 : publicNetworkRate);
         response.setCidr(vpc.getCidr());
         response.setRestartRequired(vpc.isRestartRequired());
         response.setNetworkDomain(vpc.getNetworkDomain());
@@ -3717,6 +3804,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         populateDomain(response, result.getDomainId());
         response.setState(result.getState().toString());
         response.setSourceNat(result.getSourceNat());
+        response.setDescription(result.getDescription());
 
         NetworkACL acl =  ApiDBUtils.findByNetworkACLId(result.getNetworkACLId());
         if (acl != null) {
@@ -4781,6 +4869,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         setResponseIpAddress(result, response);
         response.setNicId(nic.getUuid());
         response.setNwId(network.getUuid());
+        response.setDescription(result.getDescription());
         response.setObjectName("nicsecondaryip");
         return response;
     }
@@ -4802,6 +4891,16 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
      */
     @Override
     public NicResponse createNicResponse(Nic result) {
+        return createNicResponse(result, null);
+    }
+
+    /**
+     * Same as {@link #createNicResponse(Nic)}, but when {@code networkId} is given (a {@code listNics?networkid=}
+     * query), the trunk nic's {@code associatednetworks} is narrowed to that one network instead of every
+     * network the nic trunks - callers that asked about one specific network shouldn't get every other one back.
+     */
+    @Override
+    public NicResponse createNicResponse(Nic result, Long networkId) {
         NicResponse response = new NicResponse();
         NetworkVO network = _entityMgr.findById(NetworkVO.class, result.getNetworkId());
         VMInstanceVO vm = _entityMgr.findById(VMInstanceVO.class, result.getInstanceId());
@@ -4867,11 +4966,17 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
                 for (NicSecondaryIpVO ip : secondaryIps) {
                     NicSecondaryIpResponse ipRes = new NicSecondaryIpResponse();
                     ipRes.setId(ip.getUuid());
+                    ipRes.setDescription(ip.getDescription());
                     setResponseIpAddress(ip, ipRes);
                     ipList.add(ipRes);
                 }
                 response.setSecondaryIps(ipList);
             }
+        }
+        /*trunked / associatednetworks - multi-VLAN trunk nic, if any*/
+        response.setTrunked(result.getMultiNetwork());
+        if (result.getMultiNetwork()) {
+            response.setAssociatedNetworks(ApiDBUtils.findAssociatedNetworkResponses(result.getId(), networkId));
         }
         /*18: extra dhcp options */
         List<NicExtraDhcpOptionResponse> nicExtraDhcpOptionResponses = nicExtraDhcpOptionVOs
@@ -4898,6 +5003,10 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         }
 
         response.setEnabled(result.isEnabled());
+
+        Integer nicNetworkRate = result.getNetworkRate();
+        response.setNetworkRate(nicNetworkRate != null && nicNetworkRate > 0 ? nicNetworkRate : -1);
+
         return response;
     }
 
@@ -5156,6 +5265,7 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         response.setSchedule(schedule.getSchedule());
         response.setTimezone(schedule.getTimezone());
         response.setMaxBackups(schedule.getMaxBackups());
+        response.setIsolated(schedule.isIsolated());
 
         if (schedule.getQuiesceVM() != null) {
             response.setQuiesceVM(schedule.getQuiesceVM());
@@ -5442,8 +5552,21 @@ public class ApiResponseHelper implements ResponseGenerator, ResourceIdSupport {
         response.setIcmpCode(fwRule.getIcmpCode());
         response.setIcmpType(fwRule.getIcmpType());
 
-        Network network = ApiDBUtils.findNetworkById(fwRule.getNetworkId());
-        response.setNetworkId(network.getUuid());
+        Long networkId = fwRule.getNetworkId();
+        if (networkId != null) {
+            Network network = ApiDBUtils.findNetworkById(networkId);
+            if (network != null) {
+                response.setNetworkId(network.getUuid());
+            }
+        }
+
+        Long vpcId = fwRule.getVpcId();
+        if (vpcId != null) {
+            Vpc vpc = ApiDBUtils.findVpcById(vpcId);
+            if (vpc != null) {
+                response.setVpcId(vpc.getUuid());
+            }
+        }
 
         FirewallRule.State state = fwRule.getState();
         String stateToSet = state.toString();
@@ -5756,6 +5879,7 @@ protected Map<String, ResourceIcon> getResourceIconsUsingOsCategory(List<Templat
 
         guiThemeResponse.setJsonConfiguration(guiThemeJoin.getJsonConfiguration());
         guiThemeResponse.setCss(guiThemeJoin.getCss());
+        guiThemeResponse.setLoginBaseDomain(guiThemeJoin.getLoginBaseDomain());
         guiThemeResponse.setResponseName("guithemes");
 
         return guiThemeResponse;

@@ -17,6 +17,7 @@
 package org.apache.cloudstack.api.command.user.vm;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -33,21 +34,33 @@ import org.apache.cloudstack.api.ApiConstants;
 import org.apache.cloudstack.api.ApiConstants.BootMode;
 import org.apache.cloudstack.api.ApiConstants.BootType;
 import org.apache.cloudstack.api.ApiConstants.IoDriverPolicy;
+import org.apache.cloudstack.api.ApiErrorCode;
+import org.apache.cloudstack.api.ServerApiException;
+import org.apache.cloudstack.context.CallContext;
 import org.apache.cloudstack.vm.lease.VMLeaseManager;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.mockito.Spy;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.cloud.configuration.Resource;
 import com.cloud.exception.InvalidParameterValueException;
+import com.cloud.exception.PermissionDeniedException;
+import com.cloud.exception.ResourceAllocationException;
+import com.cloud.hypervisor.Hypervisor;
+import com.cloud.network.Network;
+import com.cloud.network.Network.IpAddresses;
 import com.cloud.network.NetworkService;
+import com.cloud.offering.DiskOffering;
+import com.cloud.template.VirtualMachineTemplate;
+import com.cloud.user.Account;
+import com.cloud.user.User;
 import com.cloud.utils.db.EntityManager;
 import com.cloud.vm.VmDetailConstants;
-import com.cloud.network.Network;
-import com.cloud.template.VirtualMachineTemplate;
-import com.cloud.offering.DiskOffering;
-import com.cloud.network.Network.IpAddresses;
 import com.cloud.vm.VmDiskInfo;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -81,7 +94,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getBootType();
         });
-        assertTrue(thrownException.getMessage().contains("Invalid bootType INVALID"));
+        assertEquals("vm.deploy.boot.type.invalid", thrownException.getMessageKey());
     }
 
     @Test
@@ -121,7 +134,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getBootMode();
         });
-        assertTrue(thrownException.getMessage().contains("Invalid bootmode: INVALID specified for VM: null. Valid values are: [LEGACY, SECURE]"));
+        assertEquals("vm.deploy.boot.mode.invalid", thrownException.getMessageKey());
     }
 
     @Test
@@ -132,7 +145,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getBootMode();
         });
-        assertTrue(thrownException.getMessage().contains("bootmode must be specified for the VM with boot type: UEFI. Valid values are: [LEGACY, SECURE]"));
+        assertEquals("vm.deploy.boot.mode.required.for.uefi", thrownException.getMessageKey());
     }
 
     @Test
@@ -179,7 +192,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getLeaseExpiryAction();
         });
-        assertTrue(thrownException.getMessage().contains("Invalid value configured for leaseexpiryaction"));
+        assertEquals("vm.deploy.lease.expiry.action.invalid", thrownException.getMessageKey());
     }
 
     @Test
@@ -207,7 +220,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getIoDriverPolicy();
         });
-        assertTrue(thrownException.getMessage().contains("Invalid io policy INVALID"));
+        assertEquals("vm.deploy.io.driver.policy.invalid", thrownException.getMessageKey());
     }
 
     @Test
@@ -247,7 +260,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getNetworkIds();
         });
-        assertTrue(thrownException.getMessage().contains("nicnetworklist can't be specified along with networkids"));
+        assertEquals("vm.deploy.nic.network.list.mutually.exclusive", thrownException.getMessageKey());
     }
 
     @Test
@@ -260,7 +273,160 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getNetworkIds();
         });
-        assertTrue(thrownException.getMessage().contains("ipToNetworkMap can't be specified along with networkIds or ipAddress"));
+        assertEquals("vm.deploy.ip.to.network.map.mutually.exclusive", thrownException.getMessageKey());
+    }
+
+    @Test
+    public void testGetNetworkIdsNicNetworksList() {
+        // the request-binding framework hands back these keys as Integer, not String
+        Map<Object, Object> nicNetworksList = new HashMap<>();
+        Map<String, String> entry0 = new HashMap<>();
+        entry0.put("networkids", "1,2,3");
+        Map<String, String> entry1 = new HashMap<>();
+        entry1.put("networkids", "4");
+        nicNetworksList.put(1, entry1);
+        nicNetworksList.put(0, entry0);
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", nicNetworksList);
+        ReflectionTestUtils.setField(cmd, "networkIds", null);
+        ReflectionTestUtils.setField(cmd, "ipToNetworkList", null);
+        ReflectionTestUtils.setField(cmd, "vAppNetworks", null);
+        ReflectionTestUtils.setField(cmd, "ipAddress", null);
+        ReflectionTestUtils.setField(cmd, "ip6Address", null);
+        ReflectionTestUtils.setField(cmd, "_networkService", mock(NetworkService.class));
+
+        List<Long> result = cmd.getNetworkIds();
+
+        // primaries only, in ascending index order (0 then 1) despite being inserted out of order
+        assertEquals(Arrays.asList(1L, 4L), result);
+    }
+
+    @Test
+    public void testGetNicNetworksListResolvesPrimaryAndAssociatedNetworkIds() {
+        Map<Object, Object> nicNetworksList = new HashMap<>();
+        Map<String, String> entry0 = new HashMap<>();
+        entry0.put("networkids", "1,2,3");
+        nicNetworksList.put(0, entry0);
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", nicNetworksList);
+        ReflectionTestUtils.setField(cmd, "_networkService", mock(NetworkService.class));
+
+        List<BaseDeployVMCmd.NicNetworkGrouping> result = cmd.getNicNetworksList();
+
+        assertEquals(1, result.size());
+        assertEquals(Long.valueOf(1L), result.get(0).getPrimaryNetworkId());
+        assertEquals(Arrays.asList(2L, 3L), result.get(0).getAssociatedNetworkIds());
+    }
+
+    @Test
+    public void testGetNicNetworksListParsesAssociatedNetworkIps() {
+        // ip4addresses/ip6addresses are positionally aligned to networkids after its first (primary) entry -
+        // here network 2 gets an explicit ip4/ip6, network 3 is left blank (auto-allocates)
+        Map<Object, Object> nicNetworksList = new HashMap<>();
+        Map<String, String> entry0 = new HashMap<>();
+        entry0.put("networkids", "1,2,3");
+        entry0.put("ip4addresses", "10.1.1.5,");
+        entry0.put("ip6addresses", "fd00::5,");
+        nicNetworksList.put(0, entry0);
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", nicNetworksList);
+        ReflectionTestUtils.setField(cmd, "_networkService", mock(NetworkService.class));
+
+        List<BaseDeployVMCmd.NicNetworkGrouping> result = cmd.getNicNetworksList();
+
+        Map<Long, IpAddresses> associatedNetworkIps = result.get(0).getAssociatedNetworkIps();
+        assertEquals(1, associatedNetworkIps.size());
+        assertEquals("10.1.1.5", associatedNetworkIps.get(2L).getIp4Address());
+        assertEquals("fd00::5", associatedNetworkIps.get(2L).getIp6Address());
+        assertFalse(associatedNetworkIps.containsKey(3L));
+    }
+
+    @Test
+    public void testGetNicNetworksListRejectsTooManyAssociatedNetworkIps() {
+        Map<Object, Object> nicNetworksList = new HashMap<>();
+        Map<String, String> entry0 = new HashMap<>();
+        entry0.put("networkids", "1,2");
+        entry0.put("ip4addresses", "10.1.1.5,10.1.1.6,10.1.1.7");
+        nicNetworksList.put(0, entry0);
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", nicNetworksList);
+        ReflectionTestUtils.setField(cmd, "_networkService", mock(NetworkService.class));
+
+        InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
+            cmd.getNicNetworksList();
+        });
+        assertEquals("vm.deploy.nic.networks.list.ip.addresses.exceed", thrownException.getMessageKey());
+        assertEquals(1, thrownException.getMetadata().get("count"));
+    }
+
+    @Test
+    public void testGetNetworkIdsNicNetworksListAndNetworkIds() {
+        Map<Object, Object> nicNetworksList = new HashMap<>();
+        Map<String, String> entry0 = new HashMap<>();
+        entry0.put("networkids", "1,2");
+        nicNetworksList.put(0, entry0);
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", nicNetworksList);
+        ReflectionTestUtils.setField(cmd, "networkIds", Arrays.asList(1L, 2L));
+
+        InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
+            cmd.getNetworkIds();
+        });
+        assertEquals("vm.deploy.nic.networks.list.mutually.exclusive", thrownException.getMessageKey());
+        assertEquals(ApiConstants.NIC_NETWORKS_LIST, thrownException.getMetadata().get("nicNetworksListKey"));
+    }
+
+    @Test
+    public void testGetNetworkIdsRejectsNicNetworksListForNonAdminCaller() {
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", null);
+        Map<String, String> rawParams = new HashMap<>();
+        rawParams.put("nicnetworkslist[0].networkids", "1,2");
+        cmd.setFullUrlParams(rawParams);
+
+        Account caller = mock(Account.class);
+        when(caller.getType()).thenReturn(Account.Type.DOMAIN_ADMIN);
+        CallContext callContext = mock(CallContext.class);
+        when(callContext.getCallingAccount()).thenReturn(caller);
+
+        try (MockedStatic<CallContext> callContextMock = Mockito.mockStatic(CallContext.class)) {
+            callContextMock.when(CallContext::current).thenReturn(callContext);
+
+            PermissionDeniedException thrown = assertThrows(PermissionDeniedException.class, cmd::getNetworkIds);
+            assertEquals("vm.deploy.nic.networks.list.root.admin.only", thrown.getMessageKey());
+            assertEquals(ApiConstants.NIC_NETWORKS_LIST, thrown.getMetadata().get("nicNetworksListKey"));
+        }
+    }
+
+    @Test
+    public void testGetNetworkIdsAllowsNicNetworksListForRootAdminCaller() {
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", null);
+        ReflectionTestUtils.setField(cmd, "networkIds", null);
+        ReflectionTestUtils.setField(cmd, "vAppNetworks", null);
+        ReflectionTestUtils.setField(cmd, "ipToNetworkList", null);
+        Map<String, String> rawParams = new HashMap<>();
+        rawParams.put("nicnetworkslist[0].networkids", "1,2");
+        cmd.setFullUrlParams(rawParams);
+
+        Account caller = mock(Account.class);
+        when(caller.getType()).thenReturn(Account.Type.ADMIN);
+        CallContext callContext = mock(CallContext.class);
+        when(callContext.getCallingAccount()).thenReturn(caller);
+
+        try (MockedStatic<CallContext> callContextMock = Mockito.mockStatic(CallContext.class)) {
+            callContextMock.when(CallContext::current).thenReturn(callContext);
+
+            assertNull(cmd.getNetworkIds());
+        }
+    }
+
+    @Test
+    public void testGetNetworkIdsDoesNotRejectWhenNicNetworksListKeyAbsentFromRawParams() {
+        ReflectionTestUtils.setField(cmd, "nicNetworksList", null);
+        ReflectionTestUtils.setField(cmd, "networkIds", Arrays.asList(1L, 2L));
+        ReflectionTestUtils.setField(cmd, "vAppNetworks", null);
+        ReflectionTestUtils.setField(cmd, "ipToNetworkList", null);
+        Map<String, String> rawParams = new HashMap<>();
+        rawParams.put("networkids", "1,2");
+        cmd.setFullUrlParams(rawParams);
+
+        List<Long> result = cmd.getNetworkIds();
+
+        assertEquals(Arrays.asList(1L, 2L), result);
     }
 
     @Test
@@ -271,7 +437,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getIpToNetworkMap();
         });
-        assertTrue(thrownException.getMessage().contains("NetworkIds and ipAddress can't be specified along with ipToNetworkMap parameter"));
+        assertEquals("vm.deploy.network.ids.ip.address.with.ip.to.network.map", thrownException.getMessageKey());
     }
 
     @Test
@@ -282,7 +448,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getIpToNetworkMap();
         });
-        assertTrue(thrownException.getMessage().contains("NetworkIds and ipAddress can't be specified along with ipToNetworkMap parameter"));
+        assertEquals("vm.deploy.network.ids.ip.address.with.ip.to.network.map", thrownException.getMessageKey());
     }
 
     @Test
@@ -381,7 +547,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getIpToNetworkMap();
         });
-        assertTrue(thrownException.getMessage().contains("Mac address is not valid"));
+        assertEquals("vm.deploy.mac.address.invalid", thrownException.getMessageKey());
     }
 
     @Test
@@ -455,7 +621,7 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getDataDiskTemplateToDiskOfferingMap();
         });
-        assertTrue(thrownException.getMessage().contains("diskofferingid parameter can't be specified along with datadisktemplatetodiskofferinglist parameter"));
+        assertEquals("vm.deploy.diskofferingid.with.datadisktemplatetodiskofferinglist", thrownException.getMessageKey());
     }
 
     @Test
@@ -478,6 +644,190 @@ public class DeployVMCmdTest {
         InvalidParameterValueException thrownException = assertThrows(InvalidParameterValueException.class, () -> {
             cmd.getDataDiskTemplateToDiskOfferingMap();
         });
-        assertTrue(thrownException.getMessage().contains("Unable to translate and find entity with datadisktemplateid"));
+        assertEquals("vm.deploy.datadisktemplateid.not.found", thrownException.getMessageKey());
+    }
+
+    @After
+    public void tearDownCallContext() {
+        CallContext.unregisterAll();
+    }
+
+    @Test
+    public void testHandleCreateResourceAllocationExceptionAccountCause() {
+        CallContext.register(mock(User.class), mock(Account.class));
+        CallContext.current().putErrorContextParameter("resourceLimitCause", Resource.ResourceOwnerType.Account);
+        ResourceAllocationException ex = new ResourceAllocationException("limit exceeded", Resource.ResourceType.cpu);
+
+        ServerApiException thrown = assertThrows(ServerApiException.class, () -> cmd.handleCreateResourceAllocationException(ex));
+
+        assertEquals(ApiErrorCode.RESOURCE_ALLOCATION_ERROR, thrown.getErrorCode());
+        assertEquals("vm.deploy.resourcelimit.exceeded.account", thrown.getMessageKey());
+    }
+
+    @Test
+    public void testHandleCreateResourceAllocationExceptionDomainCause() {
+        CallContext.register(mock(User.class), mock(Account.class));
+        CallContext.current().putErrorContextParameter("resourceLimitCause", Resource.ResourceOwnerType.Domain);
+        ResourceAllocationException ex = new ResourceAllocationException("limit exceeded", Resource.ResourceType.cpu);
+
+        ServerApiException thrown = assertThrows(ServerApiException.class, () -> cmd.handleCreateResourceAllocationException(ex));
+
+        assertEquals(ApiErrorCode.RESOURCE_ALLOCATION_ERROR, thrown.getErrorCode());
+        assertEquals("vm.deploy.resourcelimit.exceeded.domain", thrown.getMessageKey());
+    }
+
+    @Test
+    public void testHandleCreateResourceAllocationExceptionNoCauseFallsBackToPlainMessage() {
+        CallContext.register(mock(User.class), mock(Account.class));
+        // no "resourceLimitCause" error context parameter set
+        ResourceAllocationException ex = new ResourceAllocationException("some other allocation failure", Resource.ResourceType.cpu);
+
+        ServerApiException thrown = assertThrows(ServerApiException.class, () -> cmd.handleCreateResourceAllocationException(ex));
+
+        assertEquals(ApiErrorCode.RESOURCE_ALLOCATION_ERROR, thrown.getErrorCode());
+        assertNull(thrown.getMessageKey());
+        assertEquals(ex.getMessage(), thrown.getDescription());
+    }
+
+    @Test
+    public void testSetServiceOfferingId() {
+        cmd.setServiceOfferingId(101L);
+        assertEquals(Long.valueOf(101L), cmd.getServiceOfferingId());
+    }
+
+    @Test
+    public void testSetTemplateId() {
+        cmd.setTemplateId(102L);
+        assertEquals(Long.valueOf(102L), cmd.getTemplateId());
+    }
+
+    @Test
+    public void testSetVolumeId() {
+        cmd.setVolumeId(103L);
+        assertEquals(Long.valueOf(103L), cmd.getVolumeId());
+    }
+
+    @Test
+    public void testSetSnapshotId() {
+        cmd.setSnapshotId(104L);
+        assertEquals(Long.valueOf(104L), cmd.getSnapshotId());
+    }
+
+    @Test
+    public void testSetZoneId() {
+        cmd.setZoneId(105L);
+        assertEquals(Long.valueOf(105L), cmd.getZoneId());
+    }
+
+    @Test
+    public void testSetName() {
+        cmd.setName("vm-name");
+        assertEquals("vm-name", cmd.getName());
+    }
+
+    @Test
+    public void testSetDisplayName() {
+        cmd.setDisplayName("vm-display-name");
+        assertEquals("vm-display-name", cmd.getDisplayName());
+    }
+
+    @Test
+    public void testSetAccountName() {
+        cmd.setAccountName("account-name");
+        assertEquals("account-name", cmd.getAccountName());
+    }
+
+    @Test
+    public void testSetDomainId() {
+        cmd.setDomainId(106L);
+        assertEquals(Long.valueOf(106L), cmd.getDomainId());
+    }
+
+    @Test
+    public void testSetNetworkIds() {
+        List<Long> networkIds = Arrays.asList(11L, 12L);
+        cmd.setNetworkIds(networkIds);
+        assertEquals(networkIds, cmd.getNetworkIds());
+    }
+
+    @Test
+    public void testSetBootType() {
+        cmd.setBootType("UEFI");
+        assertEquals(BootType.UEFI, cmd.getBootType());
+    }
+
+    @Test
+    public void testSetBootMode() {
+        cmd.setBootType("UEFI");
+        cmd.setBootMode("SECURE");
+        assertEquals(BootMode.SECURE, cmd.getBootMode());
+    }
+
+    @Test
+    public void testSetHypervisor() {
+        cmd.setHypervisor("KVM");
+        assertEquals(Hypervisor.HypervisorType.KVM, cmd.getHypervisor());
+    }
+
+    @Test
+    public void testSetUserData() {
+        cmd.setUserData("dXNlci1kYXRh");
+        assertEquals("dXNlci1kYXRh", cmd.getUserData());
+    }
+
+    @Test
+    public void testSetKeyboard() {
+        cmd.setKeyboard("us");
+        assertEquals("us", cmd.getKeyboard());
+    }
+
+    @Test
+    public void testSetProjectId() {
+        cmd.setProjectId(107L);
+        assertEquals(Long.valueOf(107L), ReflectionTestUtils.getField(cmd, "projectId"));
+    }
+
+    @Test
+    public void testSetDisplayVm() {
+        cmd.setDisplayVm(Boolean.FALSE);
+        assertEquals(Boolean.FALSE, cmd.isDisplayVm());
+    }
+
+    @Test
+    public void testSetUserDataId() {
+        cmd.setUserDataId(108L);
+        assertEquals(Long.valueOf(108L), cmd.getUserdataId());
+    }
+
+    @Test
+    public void testSetAffinityGroupIds() {
+        List<Long> affinityGroupIds = Arrays.asList(21L, 22L);
+        cmd.setAffinityGroupIds(affinityGroupIds);
+        assertEquals(affinityGroupIds, cmd.getAffinityGroupIdList());
+    }
+
+    @Test
+    public void testSetDetails() {
+        Map<String, String> details = new HashMap<>();
+        details.put("key", "value");
+        cmd.setDetails(details);
+        assertEquals(details, ReflectionTestUtils.getField(cmd, "details"));
+    }
+
+    @Test
+    public void testSetExtraConfig() {
+        cmd.setExtraConfig("cpu-mode=host-passthrough");
+        assertEquals("cpu-mode=host-passthrough", cmd.getExtraConfig());
+    }
+
+    @Test
+    public void testSetDynamicScalingEnabled() {
+        cmd.setDynamicScalingEnabled(Boolean.FALSE);
+        assertFalse(cmd.isDynamicScalingEnabled());
+    }
+
+    @Test
+    public void testIsBlankInstance() {
+        assertFalse(cmd.isBlankInstance());
     }
 }

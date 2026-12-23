@@ -56,6 +56,10 @@ public class BackupScheduleResponse extends BaseResponse {
     @Param(description = "maximum number of backups retained")
     private Integer maxBackups;
 
+    @SerializedName(ApiConstants.ISOLATED)
+    @Param(description = ApiConstants.PARAMETER_DESCRIPTION_ISOLATED_BACKUPS)
+    private boolean isolated;
+
     @SerializedName(ApiConstants.ACCOUNT)
     @Param(description = "the account that the backup schedule is associated with")
     private String account;
@@ -134,6 +138,10 @@ public class BackupScheduleResponse extends BaseResponse {
 
     public void setQuiesceVM(Boolean quiesceVM) {
         this.quiesceVM = quiesceVM;
+    }
+
+    public void setIsolated(boolean isolated) {
+        this.isolated = isolated;
     }
 
     public String getAccount() {
